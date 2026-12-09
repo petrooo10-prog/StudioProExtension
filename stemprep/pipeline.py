@@ -1,0 +1,155 @@
+"""Analyse a set of stems -> tracks (type, name, colour, fader) + session tempo/key."""
+from dataclasses import dataclass, field
+from pathlib import Path
+import statistics
+
+import numpy as np
+
+from . import audio_io, classify, key as keymod, levels, presets, tempo as tempomod
+from .classify import RHYTHM
+
+
+@dataclass
+class TrackInfo:
+    path: str
+    file: str
+    duration: float = 0.0
+    sr: int = 0
+    channels: int = 0
+    peak_db: float = -200.0
+    category: str = "Other"
+    confidence: float = 0.0
+    source: str = ""
+    flags: list = field(default_factory=list)       # from analysis
+    notes: list = field(default_factory=list)       # from preset application (levels etc.)
+    audio_guess: str = ""
+    name: str = ""
+    color: str = "#CFD8DC"
+    fader_db: float = 0.0
+    clip_gain_db: float = 0.0
+    # cached analysis (small)
+    env: object = None
+    env_fr: float = 0.0
+    chroma: object = None
+    error: str = ""
+
+
+@dataclass
+class Analysis:
+    tracks: list = field(default_factory=list)
+    tempo: tempomod.TempoResult = field(default_factory=tempomod.TempoResult)
+    tempo_ref: str = ""
+    tempo_notes: list = field(default_factory=list)
+    key: dict = field(default_factory=lambda: {"key": "", "confidence": 0.0, "runner_up": ""})
+
+
+def analyse_track(path) -> TrackInfo:
+    p = Path(path)
+    t = TrackInfo(path=str(p), file=p.name)
+    try:
+        data, sr = audio_io.load_audio(p)
+    except Exception as e:                       # unreadable file
+        t.error = str(e)
+        t.flags.append(f"cannot read: {e}")
+        t.category, t.source = "Other", "error"
+        return t
+    t.sr, t.channels = sr, data.shape[1]
+    t.duration = len(data) / sr
+    t.peak_db = round(audio_io.peak_db(data), 1)
+    y = audio_io.to_mono_analysis(data, sr)
+    del data
+    feats = classify.audio_features(y, audio_io.ANALYSIS_SR)
+    c = classify.classify_track(p, feats, y, audio_io.ANALYSIS_SR)
+    t.category, t.confidence, t.source = c.category, c.confidence, c.source
+    t.audio_guess = c.audio_guess
+    t.flags.extend(c.flags)
+    if t.peak_db <= -90:
+        t.flags.append("silent file")
+    t.env, t.env_fr = tempomod.onset_envelope(y, audio_io.ANALYSIS_SR)
+    t.chroma = keymod.chroma_vector(y, audio_io.ANALYSIS_SR)
+    return t
+
+
+def compute_tempo(tracks, preset):
+    cfg = preset["tempo"]
+    prio = cfg["reference_priority"]
+    cands = sorted((t for t in tracks if t.category in prio and t.env is not None),
+                   key=lambda t: prio.index(t.category))
+    notes, results = [], []
+    for t in cands[:3]:
+        r = tempomod.estimate_tempo(t.env, t.env_fr, t.duration, cfg["bpm_min"], cfg["bpm_max"])
+        if r.bpm:
+            results.append((t, r))
+    if not results:
+        return tempomod.TempoResult(), "", ["no rhythmic track found: set BPM manually"]
+    good = [x for x in results if x[1].confidence >= 0.2]
+    ref_t, ref_r = good[0] if good else max(results, key=lambda x: x[1].confidence)
+    if not good:
+        notes.append("low tempo confidence: check BPM manually")
+    for t, r in results:
+        if t is ref_t:
+            continue
+        ratio = r.bpm_float / ref_r.bpm_float
+        same = any(abs(ratio - k) < 0.015 for k in (1.0, 2.0, 0.5))
+        if not same and r.confidence >= 0.2:
+            notes.append(f"{t.file} suggests {r.bpm} BPM (reference {ref_r.bpm})")
+    tol = cfg.get("offset_tolerance_ms", 30)
+    if abs(ref_r.offset_ms) > tol:
+        notes.append(f"beat grid is {ref_r.offset_ms:+.0f} ms from file start (not moved)")
+    if abs(ref_r.drift_ms_at_end) > 50:
+        notes.append(f"integer BPM drifts ~{ref_r.drift_ms_at_end:+.0f} ms by the end "
+                     f"(true tempo ~{ref_r.bpm_float}); adjust manually")
+    return ref_r, ref_t.file, notes
+
+
+def compute_key(tracks):
+    ch, w = [], []
+    for t in tracks:
+        if t.chroma is None or t.category in RHYTHM or t.category in ("FX", "Other"):
+            continue
+        ch.append(t.chroma)
+        w.append(1.5 if t.category == "Bass" else 1.0)
+    return keymod.estimate_key(ch, w)
+
+
+def apply_preset(tracks, preset):
+    """(Re)compute names, colours, faders from current categories. Safe to call repeatedly."""
+    presets.assign_names(tracks, preset)
+    lv = preset["levels"]
+    for t in tracks:
+        info = presets.category_info(preset, t.category)
+        t.color = info["color"]
+        fr = levels.compute_fader(t.peak_db, info["fader_target_db"], lv["min_db"], lv["max_db"],
+                                  lv["max_fader_db"])
+        t.fader_db, t.clip_gain_db = fr.fader_db, fr.clip_gain_db
+        t.notes = [fr.note] if fr.note else []
+    durs = [t.duration for t in tracks if t.duration > 0]
+    if len(durs) >= 3:
+        med = statistics.median(durs)
+        for t in tracks:
+            if t.duration > 0 and abs(t.duration - med) > 0.05:
+                t.notes.append(f"length differs from others ({t.duration - med:+.2f}s)")
+    tracks.sort(key=lambda t: (presets.category_info(preset, t.category)["order"],
+                               presets.natural_key(t.file)))
+
+
+def analyse_files(paths, preset, progress=None) -> Analysis:
+    a = Analysis()
+    paths = list(paths)
+    for i, p in enumerate(paths):
+        if progress:
+            progress(i, len(paths), Path(p).name)
+        a.tracks.append(analyse_track(p))
+    if progress:
+        progress(len(paths), len(paths), "tempo / key")
+    a.tempo, a.tempo_ref, a.tempo_notes = compute_tempo(a.tracks, preset)
+    a.key = compute_key(a.tracks)
+    apply_preset(a.tracks, preset)
+    return a
+
+
+def refresh(a: Analysis, preset):
+    """Call after the user changes categories."""
+    a.tempo, a.tempo_ref, a.tempo_notes = compute_tempo(a.tracks, preset)
+    a.key = compute_key(a.tracks)
+    apply_preset(a.tracks, preset)

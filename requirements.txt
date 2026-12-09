@@ -1,0 +1,5 @@
+numpy
+scipy
+soundfile        # optional but recommended (more WAV variants)
+tkinterdnd2      # optional: drag & drop onto the window
+pyinstaller      # only to build the .exe
