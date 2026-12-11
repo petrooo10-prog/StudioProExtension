@@ -1,5 +1,7 @@
 """StemPrep GUI: dark, modern look built on ttk (no extra dependencies). English only."""
+import os
 import queue
+import subprocess
 import sys
 import threading
 import tkinter as tk
@@ -8,6 +10,7 @@ from tkinter import filedialog, messagebox, ttk
 from tkinter import font as tkfont
 
 from . import chords as chordmod, exporter, paths, pipeline, presets
+from .preset_editor import PresetEditor
 
 try:                                   # optional drag & drop: pip install tkinterdnd2
     from tkinterdnd2 import DND_FILES, TkinterDnD
@@ -42,7 +45,7 @@ class App(_Base):
         self.title("StemPrep")
         self.geometry("1180x720")
         self.minsize(960, 600)
-        self.files, self.analysis = [], None
+        self.files, self.analysis, self.last_song = [], None, None
         self.preset = presets.load_preset("Default")
         self.q = queue.Queue()
         self._swatches = {}
@@ -140,11 +143,11 @@ class App(_Base):
         right.pack(side="right")
         ttk.Label(right, text="Preset", style="Hint.TLabel").pack(side="left", padx=(0, 8))
         self.preset_var = tk.StringVar(value="Default")
-        cb = ttk.Combobox(right, textvariable=self.preset_var, values=presets.list_presets(),
-                          state="readonly", width=16)
-        cb.pack(side="left")
-        cb.bind("<<ComboboxSelected>>", lambda e: self.change_preset())
-        ttk.Button(right, text="Open folder", command=self.open_presets).pack(side="left", padx=(8, 0))
+        self.preset_box = ttk.Combobox(right, textvariable=self.preset_var, values=presets.list_presets(),
+                                       state="readonly", width=16)
+        self.preset_box.pack(side="left")
+        self.preset_box.bind("<<ComboboxSelected>>", lambda e: self.change_preset())
+        ttk.Button(right, text="Edit colours & levels", command=self.edit_preset).pack(side="left", padx=(8, 0))
 
         # toolbar
         bar = ttk.Frame(root)
@@ -176,8 +179,9 @@ class App(_Base):
         self.tree.bind("<Double-1>", self._menu)
         self.tree.bind("<Button-3>", self._menu)
         self.empty = tk.Label(table, bg=C["card"], fg=C["muted"], font=("Segoe UI", 11), justify="center",
-                              text="Drop .wav stems here\nor use  + Add files" if HAVE_DND
-                              else "Use  + Add files  or  + Add folder\nto load your .wav stems")
+                              text=("Drop .wav stems here, or use  + Add files\n\n" if HAVE_DND else
+                                    "Use  + Add files  or  + Add folder\n\n") +
+                              "1  Add stems     2  Analyse     3  Export session     4  Open in Studio Pro")
         self.empty.place(relx=0.5, rely=0.5, anchor="center")
         if HAVE_DND:
             for w in (self, self.tree, self.empty):
@@ -239,6 +243,8 @@ class App(_Base):
         self.export_btn = ttk.Button(foot, text="Export session", style="Accent.TButton",
                                      command=self.export, state="disabled")
         self.export_btn.pack(side="right")
+        self.open_btn = ttk.Button(foot, text="Open in Studio Pro", command=self.open_song, state="disabled")
+        self.open_btn.pack(side="right", padx=(0, 8))
         self.progress = ttk.Progressbar(foot, length=220, style="Horizontal.TProgressbar")
         self.progress.pack(side="right", padx=14)
         self.status = tk.StringVar(value="Add .wav stems to begin.")
@@ -307,6 +313,33 @@ class App(_Base):
     def open_presets(self):
         import os
         os.startfile(str(paths.presets_dir()))          # Windows only (target platform)
+
+    def edit_preset(self):
+        PresetEditor(self, self.preset, C, self._preset_saved)
+
+    def _preset_saved(self, name, preset):
+        self.preset = preset
+        self.preset_var.set(name)
+        self.preset_box.configure(values=presets.list_presets())
+        if self.analysis:
+            keep = self.bpm_var.get()
+            pipeline.refresh(self.analysis, self.preset)
+            self.fill_table()
+            self.bpm_var.set(keep)
+        self.status.set(f"Preset '{name}' saved.")
+
+    def open_song(self):
+        """Open the last exported .song with Studio Pro (Windows file association)."""
+        if not self.last_song or not Path(self.last_song).exists():
+            messagebox.showinfo("StemPrep", "Export a session first.")
+            return
+        try:
+            os.startfile(str(self.last_song))
+        except Exception:
+            try:
+                subprocess.Popen(["explorer", "/select,", str(self.last_song)])
+            except Exception as e:
+                messagebox.showerror("StemPrep", f"Could not open the session:\n{e}")
 
     def change_preset(self):
         self.preset = presets.load_preset(self.preset_var.get())
@@ -436,9 +469,12 @@ class App(_Base):
         names = " ".join(chordmod.name(c) for c in r["chords"][:16])
         extra = ("\n\nChords: " + names + (" ..." if len(r["chords"]) > 16 else "")) if r["chords"] else ""
         notes = ("\n\n" + "\n".join(r["notes"])) if r["notes"] else ""
+        self.last_song = r["song"]
+        self.open_btn.config(state="normal")
         self.status.set(f"Exported: {r['song']}")
-        messagebox.showinfo("StemPrep", f"Session created:\n{r['song']}\n\nOpen it in Studio Pro 8."
-                            + extra + notes)
+        if messagebox.askyesno("StemPrep", f"Session created:\n{r['song']}" + extra + notes +
+                               "\n\nOpen it in Studio Pro now?"):
+            self.open_song()
 
 
 def main():

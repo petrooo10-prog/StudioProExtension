@@ -1,4 +1,4 @@
-# StemPrep v0.5 (نسخة أولية)
+# StemPrep v0.6 (نسخة أولية)
 
 برنامج مستقل (Windows 10/11) بياخد stems (wav) ويحلّلها:
 - نوع الآلة من اسم الملف أولاً، ثم من الصوت كاحتياطي
@@ -29,9 +29,12 @@
 ## بناء الـ exe
 شغّل `build_exe.bat` على Windows → `dist\StemPrep.exe`
 
+## الخطوات
+1. Add files (أو اسحبهم) ← 2. Analyse ← 3. Export session ← 4. Open in Studio Pro (زرار تحت، أو بيسألك بعد الـ Export)
+
 ## الـ Presets
-`%APPDATA%\StemPrep\presets\*.json` (الألوان، الترتيب، target الـ fader، قواعد الترقيم).
-انسخ `Default.json` وعدّل عليه.
+زرار **Edit colours & levels** فوق: بتختار لون كل نوع تراك وهدف الـ fader، وبتحفظ الـ preset أو تحفظه باسم جديد.
+الملفات نفسها في `%APPDATA%\StemPrep\presets\*.json`.
 
 ## مكان الحفظ
 افتراضياً: `Documents\Studio One\Songs\<اسم الـ session>\` (قابل للتغيير من الواجهة).
