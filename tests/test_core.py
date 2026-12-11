@@ -1,5 +1,6 @@
 """Run:  python tests/test_core.py   (no pytest needed)"""
 import json
+import os
 import sys
 import tempfile
 from pathlib import Path
@@ -129,5 +130,48 @@ check(songfile.argb("#FF2A2A") == "FF2A2AFF" and songfile.argb("#2A5EFF") == "FF
 center = songfile.key_center((9, "minor"))
 check([songfile.fifths(pc, center) for pc in (9, 5, 0, 7)] == [3, -1, 0, 1], "fifths: A,F,C,G = 3,-1,0,1")
 check(abs(10 ** (-6 / 20) - 0.50118723362727) < 1e-12 and abs((93 - 10) / 390 - 0.2128205128205128) < 1e-15, "formulas")
+
+# ---- waveform + first-sound detection
+from stemprep import waveform, player as playermod
+import time, types, wave as wavemod
+sil = np.zeros(SR * 3, dtype=np.float32)
+sig = np.concatenate([sil, tone([220], dur=2, amp=0.5).astype(np.float32)])
+env = waveform.envelope(sig)
+check(env.shape == (1600, 2) and (env[:, 0] <= env[:, 1]).all() and 0.45 < env[:, 1].max() <= 0.51, "envelope")
+check(abs(waveform.first_sound(sig, SR) - 3.0) < 0.03, "first sound after 3 s of silence")
+check(waveform.first_sound(np.zeros(SR), SR) == 0.0, "silent file -> 0")
+check(waveform.first_sound(tone([220], dur=1), SR) == 0.0, "sound from the start -> 0")
+with tempfile.TemporaryDirectory() as d:
+    d = Path(d)
+    write_wav(d / "Late Keys.wav", sig)
+    t = pipeline.analyse_track(d / "Late Keys.wav")
+    check(abs(t.first_sound_s - 3.0) < 0.05 and t.wave_env.shape[1] == 2, "analysis stores waveform + first sound")
+
+    # player with a fake winsound (the real one only exists on Windows)
+    calls = []
+    fake = types.SimpleNamespace(SND_FILENAME=1, SND_ASYNC=2, SND_PURGE=4,
+                                 PlaySound=lambda snd, flags: calls.append((snd, flags)))
+    playermod.winsound, playermod.Player.available = fake, True
+    x = tone([330], dur=4, sr=48000, amp=0.1)
+    write_wav(d / "t48.wav", x, sr=48000)
+    pl = playermod.Player()
+    pl.prepare(str(d / "t48.wav"))
+    check(pl.is_ready(str(d / "t48.wav")), "player cache")
+    check(pl.play(str(d / "t48.wav"), 1.0, True), "play from 1.0 s")
+    snd = calls[-1][0]
+    with wavemod.open(snd) as w:
+        dur = w.getnframes() / w.getframerate()
+        pcm = np.frombuffer(w.readframes(w.getnframes()), "<i2")
+        check(w.getframerate() == 44100 and w.getnchannels() == 1, "preview is mono <= 44.1 kHz")
+    check(abs(dur - 3.0) < 0.02, f"seek: 3 s left, got {dur}")
+    check(abs(np.abs(pcm).max() - 0.89 * 32767) < 400, "normalised preview")
+    time.sleep(0.15)
+    check(0.1 < pl.position() - 1.0 < 0.4 and pl.playing, "position advances")
+    pos = pl.stop()
+    check(not pl.playing and 1.1 < pos < 1.5 and not os.path.exists(snd), "stop returns position, removes temp file")
+    check(calls[-1][1] == 4, "PURGE on stop")
+    check(pl.play(str(d / "t48.wav"), 99.0, True) is False, "seek past the end plays nothing")
+    pl.close()
+    playermod.winsound = None
 
 print(f"All {passed} checks passed.")

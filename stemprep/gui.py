@@ -5,11 +5,14 @@ import subprocess
 import sys
 import threading
 import tkinter as tk
+
+import numpy as np
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 from tkinter import font as tkfont
 
 from . import chords as chordmod, exporter, paths, pipeline, presets
+from .player import Player
 from .preset_editor import PresetEditor
 
 try:                                   # optional drag & drop: pip install tkinterdnd2
@@ -43,14 +46,26 @@ class App(_Base):
     def __init__(self):
         super().__init__()
         self.title("StemPrep")
-        self.geometry("1180x720")
-        self.minsize(960, 600)
+        sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
+        ww, wh = min(1180, sw - 60), min(860, sh - 110)
+        self.geometry(f"{ww}x{wh}+{max(0, (sw - ww) // 2)}+{max(0, (sh - wh) // 2 - 20)}")
+        self.minsize(900, 620)
+        if sh <= 800:                       # small laptop screens: use the whole work area
+            try:
+                self.state("zoomed")
+            except Exception:
+                pass
         self.files, self.analysis, self.last_song = [], None, None
         self.preset = presets.load_preset("Default")
         self.q = queue.Queue()
         self._swatches = {}
+        self.player = Player()
+        self.cur, self.playhead, self._ph = None, 0.0, None
+        self._token, self._want_play, self._dragging, self._silent = 0, False, False, False
         self._style()
         self._build()
+        self.protocol("WM_DELETE_WINDOW", self._close)
+        self.after(40, self._tick)
         self.after(60, lambda: _dark_titlebar(self))
         self.after(100, self._poll)
 
@@ -109,7 +124,7 @@ class App(_Base):
               indicatorcolor=[("selected", C["accent"]), ("!selected", C["card2"])])
 
         s.configure("Treeview", background=C["card"], fieldbackground=C["card"], foreground=C["text"],
-                    rowheight=32, borderwidth=0)
+                    rowheight=28, borderwidth=0)
         s.layout("Treeview", [("Treeview.treearea", {"sticky": "nswe"})])
         s.map("Treeview", background=[("selected", C["sel"])], foreground=[("selected", C["text"])])
         s.configure("Treeview.Heading", background=C["card2"], foreground=C["muted"], relief="flat",
@@ -130,7 +145,7 @@ class App(_Base):
         return f
 
     def _build(self):
-        root = ttk.Frame(self, padding=(20, 16, 20, 14))
+        root = ttk.Frame(self, padding=(20, 14, 20, 12))
         root.pack(fill="both", expand=True)
 
         # header
@@ -160,7 +175,7 @@ class App(_Base):
 
         # table
         table = ttk.Frame(root, style="Card.TFrame")
-        table.pack(fill="both", expand=True)
+        self._table = table
         cols = ("file", "type", "conf", "name", "fader", "notes")
         heads = ("File", "Detected type", "Confidence", "Track name", "Fader (dB)", "Notes")
         widths = (250, 120, 90, 130, 90, 420)
@@ -188,9 +203,11 @@ class App(_Base):
                 w.drop_target_register(DND_FILES)
                 w.dnd_bind("<<Drop>>", self.on_drop)
 
+        self._build_player(root)
+
         # session cards
         cards = ttk.Frame(root)
-        cards.pack(fill="x", pady=(12, 0))
+        self._cards = cards
         cards.columnconfigure((0, 1, 2), weight=1, uniform="c")
 
         c1 = self._card(cards, "Tempo")
@@ -234,12 +251,12 @@ class App(_Base):
                      state="readonly", width=8).pack(side="right")
 
         self.warn_var = tk.StringVar(value="")
-        ttk.Label(root, textvariable=self.warn_var, style="Warn.TLabel", wraplength=1100,
-                  justify="left").pack(anchor="w", pady=(10, 0))
+        self._warn = ttk.Label(root, textvariable=self.warn_var, style="Warn.TLabel", wraplength=1100,
+                  justify="left")
 
         # footer
         foot = ttk.Frame(root)
-        foot.pack(fill="x", pady=(10, 0))
+        self._foot = foot
         self.export_btn = ttk.Button(foot, text="Export session", style="Accent.TButton",
                                      command=self.export, state="disabled")
         self.export_btn.pack(side="right")
@@ -249,6 +266,14 @@ class App(_Base):
         self.progress.pack(side="right", padx=14)
         self.status = tk.StringVar(value="Add .wav stems to begin.")
         ttk.Label(foot, textvariable=self.status, style="Status.TLabel").pack(side="left")
+
+        # Pack bottom-up: footer, warnings, session cards and player keep their size and are always
+        # visible; the table is the only part that shrinks when the window is small.
+        self._foot.pack(side="bottom", fill="x", pady=(10, 0))
+        self._warn.pack(side="bottom", anchor="w", pady=(8, 0))
+        self._cards.pack(side="bottom", fill="x", pady=(10, 0))
+        self._player_card.pack(side="bottom", fill="x", pady=(10, 0))
+        self._table.pack(fill="both", expand=True)
 
     # --------------------------------------------------------------- helpers
     def _swatch(self, color):
@@ -295,6 +320,7 @@ class App(_Base):
         self._add(out)
 
     def clear(self):
+        self._reset_player()
         self.files, self.analysis = [], None
         self.tree.delete(*self.tree.get_children())
         self.export_btn.config(state="disabled")
@@ -354,6 +380,7 @@ class App(_Base):
         if not self.files:
             messagebox.showinfo("StemPrep", "Add .wav files first.")
             return
+        self._reset_player()
         self.analyse_btn.config(state="disabled")
         self.export_btn.config(state="disabled")
         files, preset = list(self.files), self.preset
@@ -380,6 +407,12 @@ class App(_Base):
                 elif m[0] == "err":
                     messagebox.showerror("StemPrep", m[1])
                     self.analyse_btn.config(state="normal")
+                elif m[0] == "play":
+                    self._start_playback(m[1], m[2], m[3])
+                elif m[0] == "playerr":
+                    self._want_play = False
+                    self.play_btn.config(text="\u25b6  Play")
+                    messagebox.showerror("StemPrep", "Could not load the track for preview:\n" + m[1])
         except queue.Empty:
             pass
         self.after(100, self._poll)
@@ -392,8 +425,10 @@ class App(_Base):
         if a.tempo.bpm:
             self.bpm_var.set(a.tempo.bpm)
         self.key_var.set(a.key["key"])
-        self.status.set("Done. Double-click a row to change its type.")
+        self.status.set("Done. Click a row to preview it. Double-click to change its type.")
         self.fill_table()
+        if a.tracks and self.cur is None:
+            self.tree.selection_set("0")
 
     def fill_pending(self):
         self.tree.delete(*self.tree.get_children())
@@ -423,6 +458,237 @@ class App(_Base):
         self.key_info.set(f"Confidence {round(a.key['confidence'] * 100)}%  \u00b7  runner-up {a.key['runner_up']}\n"
                           "Major/minor model; maqam music may read off.")
         self.warn_var.set("\u26a0  " + "   \u26a0  ".join(a.tempo_notes) if a.tempo_notes else "")
+        self._reselect()
+
+
+    # ------------------------------------------------------------ preview player
+    @staticmethod
+    def _fmt(t):
+        t = max(0.0, float(t))
+        return f"{int(t // 60)}:{t - 60 * int(t // 60):04.1f}"
+
+    def _build_player(self, root):
+        card = self._card(root)
+        self._player_card = card
+        top = ttk.Frame(card, style="Card.TFrame")
+        top.pack(fill="x")
+        self.play_btn = ttk.Button(top, text="\u25b6  Play", style="Accent.TButton", width=9,
+                                   command=self.toggle_play, state="disabled")
+        self.play_btn.pack(side="left")
+        ttk.Button(top, text="First sound", command=self.jump_first).pack(side="left", padx=8)
+        self.norm_var = tk.BooleanVar(value=True)
+        ttk.Checkbutton(top, text="Normalize preview", variable=self.norm_var).pack(side="left", padx=4)
+        self.time_var = tk.StringVar(value="0:00.0 / 0:00.0")
+        ttk.Label(top, textvariable=self.time_var, style="Card.TLabel").pack(side="right")
+        self.player_title = tk.StringVar(
+            value="Select a track to preview it." if Player.available else "Preview needs Windows.")
+        ttk.Label(top, textvariable=self.player_title, style="Muted.TLabel").pack(side="left", padx=12)
+        self.wave = tk.Canvas(card, height=88, bg=C["bg"], highlightthickness=0, bd=0, cursor="hand2")
+        self.wave.pack(fill="x", pady=(10, 0))
+        ttk.Label(card, text="Click the waveform to play from that point  \u00b7  Space play/stop  \u00b7  "
+                             "\u2190 \u2192 seek 2 s  \u00b7  \u2191 \u2193 next track at the same time  \u00b7  F first sound",
+                  style="Muted.TLabel").pack(anchor="w", pady=(6, 0))
+        self.wave.bind("<Configure>", self.draw_wave)
+        self.wave.bind("<ButtonPress-1>", self._wave_press)
+        self.wave.bind("<B1-Motion>", self._wave_drag)
+        self.wave.bind("<ButtonRelease-1>", self._wave_release)
+        self.tree.bind("<<TreeviewSelect>>", self.on_select)
+        for seq, fn in (("<space>", self.toggle_play), ("<Left>", lambda: self.seek_rel(-2)),
+                        ("<Right>", lambda: self.seek_rel(2)), ("<Shift-Left>", lambda: self.seek_rel(-10)),
+                        ("<Shift-Right>", lambda: self.seek_rel(10)), ("<Home>", lambda: self.seek_to(0)),
+                        ("<f>", self.jump_first)):
+            for w in (self.tree, self.wave):
+                w.bind(seq, lambda e, fn=fn: (fn(), "break")[1])
+
+    def _reset_player(self):
+        self._token += 1
+        self._want_play = False
+        self.player.stop()
+        self.cur, self.playhead = None, 0.0
+        self.play_btn.config(text="\u25b6  Play", state="disabled")
+        self.player_title.set("Select a track to preview it." if Player.available else "Preview needs Windows.")
+        self.time_var.set("0:00.0 / 0:00.0")
+        self.draw_wave()
+
+    def _reselect(self):
+        """Keep the same track selected after the table was rebuilt."""
+        if not self.analysis or self.cur is None:
+            return
+        for i, t in enumerate(self.analysis.tracks):
+            if t is self.cur:
+                self._silent = True
+                self.tree.selection_set(str(i))
+                self._silent = False
+                return
+
+    def on_select(self, _event=None):
+        if self._silent or not self.analysis:
+            return
+        sel = self.tree.selection()
+        if not sel or int(sel[0]) >= len(self.analysis.tracks):
+            return
+        self.cur = t = self.analysis.tracks[int(sel[0])]
+        ok = Player.available and not t.error
+        self.play_btn.config(state="normal" if ok else "disabled")
+        fs = f"  \u00b7  first sound at {self._fmt(t.first_sound_s)}" if t.first_sound_s > 0.2 else ""
+        self.player_title.set(f"{t.name}  \u00b7  {t.category}  \u00b7  {self._fmt(t.duration)}{fs}")
+        self.playhead = min(self.playhead, t.duration)
+        self.draw_wave()
+        if ok and (self._want_play or self.player.playing):
+            self.play_from(self.playhead)          # A/B: same position, next track
+
+    def play_from(self, t):
+        tr = self.cur
+        if tr is None or tr.error or not Player.available:
+            return
+        self._want_play = True
+        self._token += 1
+        tok, path = self._token, tr.path
+        self.play_btn.config(text="\u25a0  Stop")
+        if self.player.is_ready(path):
+            self._start_playback(tok, path, t)
+            return
+        self.player.stop()
+        self.status.set(f"Loading {tr.file} ...")
+
+        def work():
+            try:
+                self.player.prepare(path)
+                self.q.put(("play", tok, path, t))
+            except Exception as e:
+                self.q.put(("playerr", str(e)))
+        threading.Thread(target=work, daemon=True).start()
+
+    def _start_playback(self, tok, path, t):
+        if tok != self._token:                       # superseded (user switched track / stopped)
+            return
+        if self.player.play(path, t, self.norm_var.get()):
+            self.status.set(f"Playing {self.cur.name if self.cur else ''}")
+        else:
+            self._want_play = False
+            self.play_btn.config(text="\u25b6  Play")
+
+    def toggle_play(self):
+        if self.cur is None:
+            return
+        if self._want_play or self.player.playing:
+            self.stop_play()
+        else:
+            if self.playhead >= self.cur.duration - 0.05:
+                self.playhead = 0.0
+            self.play_from(self.playhead)
+
+    def stop_play(self):
+        self._want_play = False
+        self._token += 1
+        pos = self.player.stop()
+        if self.cur is not None:
+            self.playhead = min(pos, self.cur.duration)
+        self.play_btn.config(text="\u25b6  Play")
+        self._update_playhead_ui()
+
+    def seek_to(self, t):
+        if self.cur is None:
+            return
+        self.playhead = max(0.0, min(float(t), self.cur.duration))
+        self._update_playhead_ui()
+        if self._want_play or self.player.playing:
+            self.play_from(self.playhead)
+
+    def seek_rel(self, dt):
+        self.seek_to(self.playhead + dt)
+
+    def jump_first(self):
+        if self.cur is not None:
+            self.seek_to(self.cur.first_sound_s if self.cur.first_sound_s > 0.2 else 0.0)
+
+    # --- waveform drawing / mouse
+    def _wave_t(self, x):
+        w = max(self.wave.winfo_width(), 1)
+        return max(0.0, min(self.cur.duration, x / w * self.cur.duration))
+
+    def _wave_press(self, e):
+        self.wave.focus_set()
+        if self.cur is None:
+            return
+        self._dragging = True
+        self.playhead = self._wave_t(e.x)
+        self._update_playhead_ui()
+
+    def _wave_drag(self, e):
+        if self._dragging and self.cur is not None:
+            self.playhead = self._wave_t(e.x)
+            self._update_playhead_ui()
+
+    def _wave_release(self, e):
+        if not self._dragging or self.cur is None:
+            return
+        self._dragging = False
+        self.playhead = self._wave_t(e.x)
+        self._update_playhead_ui()
+        self.play_from(self.playhead)                # click = hear it from there
+
+    def draw_wave(self, _event=None):
+        c = self.wave
+        c.delete("all")
+        self._ph = None
+        w, h = max(c.winfo_width(), 200), int(c.cget("height"))
+        t = self.cur
+        if t is None or t.wave_env is None:
+            c.create_text(w // 2, h // 2, fill=C["muted"], font=("Segoe UI", 10),
+                          text="Analyse, then select a track to see its waveform")
+            return
+        env, n = t.wave_env, len(t.wave_env)
+        edges = np.linspace(0, n, w + 1).astype(int)[:-1]
+        mx = np.maximum.reduceat(env[:, 1], edges)
+        mn = np.minimum.reduceat(env[:, 0], edges)
+        scale = max(float(np.abs(env).max()), 1e-6)
+        ah = h - 16
+        mid, amp = ah / 2 + 2, ah / 2 - 3
+        c.create_line(0, mid, w, mid, fill=C["line"])
+        top = [(x, mid - float(mx[x]) / scale * amp) for x in range(w)]
+        bot = [(x, mid - float(mn[x]) / scale * amp) for x in range(w - 1, -1, -1)]
+        c.create_polygon([v for pt in top + bot for v in pt], fill=t.color, outline=t.color)
+        dur = max(t.duration, 0.001)
+        step = next((s for s in (1, 2, 5, 10, 15, 30, 60, 120, 300, 600) if s / dur * w >= 80), 1200)
+        k = 0.0
+        while k < dur:
+            x = k / dur * w
+            c.create_line(x, h - 14, x, h - 9, fill=C["muted"])
+            c.create_text(x + 3, h - 6, anchor="w", fill=C["muted"], font=("Segoe UI", 8),
+                          text=f"{int(k // 60)}:{int(k % 60):02d}")
+            k += step
+        if t.first_sound_s > 0.2:
+            x = t.first_sound_s / dur * w
+            c.create_line(x, 0, x, h - 14, fill=C["warn"], dash=(4, 3))
+            c.create_text(x + 4, 9, anchor="w", fill=C["warn"], font=("Segoe UI", 8), text="first sound")
+        self._ph = c.create_line(0, 0, 0, h - 14, fill="#FFFFFF", width=2)
+        self._update_playhead_ui()
+
+    def _update_playhead_ui(self):
+        t = self.cur
+        if t is None:
+            return
+        w, h = max(self.wave.winfo_width(), 1), int(self.wave.cget("height"))
+        if self._ph is not None:
+            x = self.playhead / max(t.duration, 0.001) * w
+            self.wave.coords(self._ph, x, 0, x, h - 14)
+        self.time_var.set(f"{self._fmt(self.playhead)} / {self._fmt(t.duration)}")
+
+    def _tick(self):
+        if self.player.playing and not self._dragging and self.cur is not None:
+            self.playhead = min(self.player.position(), self.cur.duration)
+            if not self.player.playing:              # reached the end of the file
+                self._want_play = False
+                self.play_btn.config(text="\u25b6  Play")
+            self._update_playhead_ui()
+        self.after(40, self._tick)
+
+    def _close(self):
+        try:
+            self.player.close()
+        finally:
+            self.destroy()
 
     # ------------------------------------------------------ editing categories
     def _menu(self, event):

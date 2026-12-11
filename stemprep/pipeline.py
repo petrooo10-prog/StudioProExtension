@@ -5,7 +5,7 @@ import statistics
 
 import numpy as np
 
-from . import audio_io, chords as chordmod, classify, key as keymod, levels, presets, tempo as tempomod
+from . import audio_io, chords as chordmod, classify, key as keymod, levels, presets, tempo as tempomod, waveform
 from .classify import RHYTHM
 
 
@@ -34,6 +34,8 @@ class TrackInfo:
     chroma_t: object = None        # chroma timeline (frames x 12) for chord detection
     chroma_hop: float = 0.0
     peak_lin: float = 0.0
+    wave_env: object = None        # (N x 2) min/max envelope for the waveform view
+    first_sound_s: float = 0.0     # where the audio actually starts
     frames: int = 0
     bits: int = 0
     is_float: bool = False
@@ -68,6 +70,10 @@ def analyse_track(path) -> TrackInfo:
         t.frames, t.bits, t.is_float = info["frames"], info["bits"], info["is_float"]
     except Exception:
         t.frames, t.bits, t.is_float = len(data), 32, True
+    mono_full = data.mean(axis=1) if data.shape[1] > 1 else data[:, 0]
+    t.wave_env = waveform.envelope(mono_full)
+    t.first_sound_s = round(waveform.first_sound(mono_full, sr, t.peak_lin), 2)
+    del mono_full
     y = audio_io.to_mono_analysis(data, sr)
     del data
     feats = classify.audio_features(y, audio_io.ANALYSIS_SR)
