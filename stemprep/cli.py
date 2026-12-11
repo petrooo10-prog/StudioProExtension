@@ -2,7 +2,7 @@
 import argparse
 from pathlib import Path
 
-from . import exporter, pipeline, presets
+from . import chords, exporter, pipeline, presets
 
 
 def main(argv=None):
@@ -12,6 +12,7 @@ def main(argv=None):
     ap.add_argument("--export", metavar="SESSION_NAME")
     ap.add_argument("--songs-folder")
     ap.add_argument("--no-copy", action="store_true")
+    ap.add_argument("--no-chords", action="store_true")
     a = ap.parse_args(argv)
     preset = presets.load_preset(a.preset)
     files = sorted(Path(a.folder).glob("*.wav"), key=lambda p: presets.natural_key(p.name))
@@ -27,9 +28,12 @@ def main(argv=None):
         print(f"{t.name:<14} {t.category:<11} {t.confidence:>4}  {t.color}  fader {t.fader_db:+5.1f}  "
               f"{t.file}  {notes}")
     if a.export:
-        folder = exporter.export_session(a.export, res, res.tempo.bpm, res.key["key"],
-                                         a.songs_folder, not a.no_copy)
-        print("\nExported to", folder)
+        r = exporter.export_session(a.export, res, res.tempo.bpm, res.key["key"], a.songs_folder,
+                                    not a.no_copy, not a.no_chords)
+        print("\nExported:", r["song"])
+        print("Chords:", " ".join(chords.name(c) for c in r["chords"]) or "-")
+        for n in r["notes"]:
+            print("  !", n)
 
 
 if __name__ == "__main__":

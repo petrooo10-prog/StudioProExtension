@@ -45,3 +45,19 @@ def estimate_key(chromas, weights=None):
     scores.sort(reverse=True)
     conf = float(np.clip((scores[0][0] - scores[1][0]) / 0.15, 0, 1))
     return {"key": scores[0][1], "confidence": round(conf, 2), "runner_up": scores[1][1]}
+
+
+def chroma_timeline(y, sr, n_fft=8192, hop=2048):
+    """Time-resolved chroma: (frames x 12 float32, hop in seconds)."""
+    if len(y) < n_fft:
+        return None, hop / sr
+    mag = stft_mag(y, n_fft, hop)
+    freqs = np.fft.rfftfreq(n_fft, 1.0 / sr)
+    sel = (freqs >= 55) & (freqs <= 2000)
+    f = freqs[sel]
+    pc = (np.round(12 * np.log2(f / 440.0)).astype(int) + 9) % 12
+    m = np.sqrt(mag[:, sel])
+    out = np.zeros((m.shape[0], 12), dtype=np.float32)
+    for k in range(12):
+        out[:, k] = m[:, pc == k].sum(1)
+    return out, hop / sr

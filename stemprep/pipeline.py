@@ -5,7 +5,7 @@ import statistics
 
 import numpy as np
 
-from . import audio_io, classify, key as keymod, levels, presets, tempo as tempomod
+from . import audio_io, chords as chordmod, classify, key as keymod, levels, presets, tempo as tempomod
 from .classify import RHYTHM
 
 
@@ -31,6 +31,12 @@ class TrackInfo:
     env: object = None
     env_fr: float = 0.0
     chroma: object = None
+    chroma_t: object = None        # chroma timeline (frames x 12) for chord detection
+    chroma_hop: float = 0.0
+    peak_lin: float = 0.0
+    frames: int = 0
+    bits: int = 0
+    is_float: bool = False
     error: str = ""
 
 
@@ -56,6 +62,12 @@ def analyse_track(path) -> TrackInfo:
     t.sr, t.channels = sr, data.shape[1]
     t.duration = len(data) / sr
     t.peak_db = round(audio_io.peak_db(data), 1)
+    t.peak_lin = float(abs(data).max()) if data.size else 0.0
+    try:
+        info = audio_io.wav_info(p)
+        t.frames, t.bits, t.is_float = info["frames"], info["bits"], info["is_float"]
+    except Exception:
+        t.frames, t.bits, t.is_float = len(data), 32, True
     y = audio_io.to_mono_analysis(data, sr)
     del data
     feats = classify.audio_features(y, audio_io.ANALYSIS_SR)
@@ -67,6 +79,8 @@ def analyse_track(path) -> TrackInfo:
         t.flags.append("silent file")
     t.env, t.env_fr = tempomod.onset_envelope(y, audio_io.ANALYSIS_SR)
     t.chroma = keymod.chroma_vector(y, audio_io.ANALYSIS_SR)
+    ct, hop = keymod.chroma_timeline(y, audio_io.ANALYSIS_SR)
+    t.chroma_t, t.chroma_hop = (ct.astype("float32") if ct is not None else None), hop
     return t
 
 

@@ -74,3 +74,15 @@ def bassline(bpm=93, dur=30, notes=(55.0, 55.0, 65.41, 82.41), sr=SR):
         y[s:s + L] += seg[: n - s]
         k += 1
     return 0.7 * y
+
+
+def chord_stem(bpm, chords, beats_per_chord=4, sr=SR, bass=False, amp=0.3):
+    """chords: list of (root_hz, 'maj'|'min'). Sustained triads (or roots only for bass)."""
+    seg = beats_per_chord * 60 / bpm
+    out = []
+    for root, q in chords:
+        third = root * (2 ** ((4 if q == 'maj' else 3) / 12))
+        fifth = root * 2 ** (7 / 12)
+        freqs = [root] if bass else [root, third, fifth]
+        out.append(tone(freqs, dur=seg, sr=sr, harm=3, amp=amp))
+    return np.concatenate(out)

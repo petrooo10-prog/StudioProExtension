@@ -75,11 +75,59 @@ with tempfile.TemporaryDirectory() as d:
         check(res.key["key"] == "A minor", f"key got {res.key['key']}")
         check([t.name for t in res.tracks][:2] == ["Kick", "Bass"], "track order drums first then bass")
 
-    # ---- export
-    folder = exporter.export_session("Test: Song?", res, 93, "A minor", d / "Songs", True)
+    # ---- export (.song)
+    r = exporter.export_session("Test: Song?", res, 93, "A minor", d / "Songs", True, False)
+    folder = r["folder"]
     plan = json.loads((folder / exporter.PLAN_NAME).read_text(encoding="utf-8"))
     check(plan["tempo_bpm"] == 93 and plan["timestretch"] is False and len(plan["tracks"]) == 3, "plan content")
     check((folder / "Media" / "Kick.wav").exists(), "media copied")
-    check(folder.name == "Test_ Song_", "safe folder name")
+    check(folder.name == "Test_ Song_" and r["song"].exists(), "safe folder name + .song written")
+
+
+# ---- chords + key refinement on a known progression
+from stemprep import chords as chordmod, songfile
+import xml.parsers.expat, zipfile, re
+with tempfile.TemporaryDirectory() as d:
+    d = Path(d)
+    A, F, C, G = 220.0, 174.61, 261.63, 196.0
+    prog = [(A, "min"), (F, "maj"), (C, "maj"), (G, "maj")] * 2
+    write_wav(d / "Keys.wav", chord_stem(93, prog))
+    write_wav(d / "Bass.wav", chord_stem(93, [(r / 2, q) for r, q in prog], bass=True, amp=0.5))
+    write_wav(d / "Kick.wav", kick(93, len(prog) * 4 * 60 / 93, pattern=(1, 1, 1, 1)))
+    res = pipeline.analyse_files(sorted(d.glob("*.wav")), preset)
+    ev = chordmod.detect(res.tracks, res.tempo.bpm, res.key["key"], 4)
+    got = [chordmod.name(e) for e in ev]
+    check(got == ["Am", "F", "C", "G"] * 2, f"chords: {got}")
+    check([e["start"] for e in ev] == [0, 4, 8, 12, 16, 20, 24, 28], "chord starts in beats")
+    check(chordmod.refine_key({"key": "C major", "runner_up": "A minor"}, ev)["key"] == "A minor", "key refinement")
+
+    out = exporter.export_session("Prog", res, 93, res.key["key"], d / "Songs", True, True, 4)
+    check(out["key"] == "A minor", f"final key {out['key']}")
+    z = zipfile.ZipFile(out["song"])
+    check(z.testzip() is None, "zip integrity")
+    for n in z.namelist():
+        if n.endswith(".xml"):
+            xml.parsers.expat.ParserCreate().Parse(z.read(n).replace(b"\xef\xbb\xbf", b"", 1), True)   # well-formed (Studio One uses an undeclared x: prefix)
+    sx = z.read("Song/song.xml").decode("utf-8-sig")
+    mx = z.read("Devices/audiomixer.xml").decode("utf-8-sig")
+    mc = z.read("Devices/mixerconsole.xml").decode("utf-8-sig")
+    check('tempo="0.6451612903225806' in sx and "0.212820512820512" in sx, "tempo values (60/BPM, (BPM-10)/390)")
+    check('tempoFollow="0"' in sx and 'tempoFollow="2"' not in sx, "time-stretch off")
+    check(sx.count("<ChordEvent") == 8 and 'root="3" intervals="1 0 0 3' in sx, "chord events (Am root=3)")
+    check('<Attributes root="3" scale="minor"' in sx, "key signature")
+    ids = re.findall(r'<UID x:id="channelID" uid="(\{[^}]+\})"/>', sx)[1:]      # [0] = chord track
+    check(len(ids) == 3, "3 track channels")
+    for g in ids:
+        check(g in mx and g.strip("{}").replace("-", "") in mc, "channel referenced in mixer + console")
+    tid = re.findall(r'trackID="(\{[^}]+\})"', sx) + re.findall(r'clipID="(\{[^}]+\})"', sx) + ids
+    check(len(tid) == 9 and len(set(tid)) == 9, "9 distinct track/clip/channel ids")
+    names = [n for n in z.namelist() if n.startswith("Envelopes/") and n.endswith("Volume.envelopex")]
+    check(len(names) == 3, "envelope files")
+
+# ---- songfile helpers (values verified against real Studio One sessions)
+check(songfile.argb("#FF2A2A") == "FF2A2AFF" and songfile.argb("#2A5EFF") == "FFFF5E2A", "BGR colour order")
+center = songfile.key_center((9, "minor"))
+check([songfile.fifths(pc, center) for pc in (9, 5, 0, 7)] == [3, -1, 0, 1], "fifths: A,F,C,G = 3,-1,0,1")
+check(abs(10 ** (-6 / 20) - 0.50118723362727) < 1e-12 and abs((93 - 10) / 390 - 0.2128205128205128) < 1e-15, "formulas")
 
 print(f"All {passed} checks passed.")

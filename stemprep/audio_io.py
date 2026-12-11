@@ -81,3 +81,38 @@ def to_mono_analysis(data, sr, target=ANALYSIS_SR):
 def peak_db(data) -> float:
     p = float(np.max(np.abs(data))) if data.size else 0.0
     return -200.0 if p <= 1e-9 else 20 * np.log10(p)
+
+
+def wav_info(path):
+    """Header-only WAV info: frames, sr, channels, bits, is_float. Falls back to soundfile."""
+    with open(path, "rb") as f:
+        head = f.read(12)
+        if head[:4] == b"RIFF" and head[8:12] == b"WAVE":
+            fmt = None
+            while True:
+                h = f.read(8)
+                if len(h) < 8:
+                    break
+                cid, size = h[:4], struct.unpack("<I", h[4:])[0]
+                if cid == b"fmt ":
+                    body = f.read(size + (size & 1))
+                    tag, ch, sr, _, _, bits = struct.unpack("<HHIIHH", body[:16])
+                    if tag == 0xFFFE and size >= 26:
+                        tag = struct.unpack("<H", body[24:26])[0]
+                    fmt = (tag, ch, sr, bits)
+                elif cid == b"data":
+                    import os
+                    avail = os.path.getsize(path) - f.tell()
+                    n = min(size, avail)
+                    if fmt is None:
+                        break
+                    tag, ch, sr, bits = fmt
+                    return dict(frames=n // (ch * bits // 8), sr=sr, channels=ch, bits=bits,
+                                is_float=(tag == 3))
+                else:
+                    f.seek(size + (size & 1), 1)
+    import soundfile as sf
+    i = sf.info(str(path))
+    return dict(frames=i.frames, sr=i.samplerate, channels=i.channels,
+                bits=int(i.subtype.split("_")[-1]) if "_" in i.subtype and i.subtype.split("_")[-1].isdigit() else 32,
+                is_float=i.subtype in ("FLOAT", "DOUBLE"))
