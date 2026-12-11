@@ -26,7 +26,7 @@ cases = {
     "Overheads.wav": "Overheads", "Lead Vox.wav": "Vocal", "BV 2.wav": "Vocal", "ElecGtr L.wav": "Guitar",
     "Bass DI.wav": "Bass", "Synth Bass.wav": "Bass", "Rhodes.wav": "Keys", "Strings High.wav": "Strings",
     "Oud.wav": "Oud", "عود.wav": "Oud", "Tabla.wav": "Percussion", "Sweep FX.wav": "FX",
-    "Drums.wav": "Drums", "bassoon.wav": None, "Submix.wav": None, "track_03.wav": None,
+    "Drums.wav": "Drums", "bassoon.wav": "Brass", "Kamanga 2.wav": "Strings", "Qanoon.wav": "Qanun", "Violins.wav": "Strings", "Submix.wav": None, "track_03.wav": None,
 }
 for fn, exp in cases.items():
     got = classify.classify_filename(Path(fn).stem)[0]
@@ -173,5 +173,58 @@ with tempfile.TemporaryDirectory() as d:
     check(pl.play(str(d / "t48.wav"), 99.0, True) is False, "seek past the end plays nothing")
     pl.close()
     playermod.winsound = None
+
+# ---- audio-only classification (file names carry no hints) -- real-world regression
+from stemprep import learned
+import tempfile as _tf
+learned.set_store(learned.Store(Path(_tf.mkdtemp()) / "learned.json"))       # isolated, empty
+with tempfile.TemporaryDirectory() as d:
+    d = Path(d)
+    for n, y in [("track_01", kick(93, 40, pattern=(1, 1, 1, 1))), ("track_02", hats(93, 40)),
+                 ("track_03", bassline(93, 40)), ("track_04", strings()), ("track_05", vox()),
+                 ("track_06", plucked()), ("track_07", tone([220, 261.63, 329.63], dur=40, amp=.4))]:
+        write_wav(d / f"{n}.wav", y)
+    res = pipeline.analyse_files(sorted(d.glob("*.wav")), preset)
+    cat = {t.file: t.category for t in res.tracks}
+    check(cat["track_01.wav"] == "Kick", f"kick not read as bass/drums: {cat['track_01.wav']}")
+    check(cat["track_03.wav"] == "Bass", f"bass: {cat['track_03.wav']}")
+    check(cat["track_02.wav"] in ("HiHat", "Percussion", "Overheads"), "hats are rhythmic")
+    for f in ("track_04.wav", "track_05.wav", "track_06.wav", "track_07.wav"):
+        check(cat[f] not in classify.RHYTHM and cat[f] != "Bass", f"{f} (melodic) must not be drums/percussion/bass: {cat[f]}")
+    check(cat["track_05.wav"] == "Vocal", "voice-like phrasing -> Vocal")
+
+    # ---- learning from corrections
+    st = learned.get_store()
+    feats = {t.file: t.feats for t in res.tracks}
+    st.learn("Sara 1.wav", "Vocal", feats["track_05.wav"], save=False)
+    c = classify.classify_track("Sara 2.wav", None, st)
+    check(c.category == "Vocal" and c.source == "learned", "taught file-name word is remembered")
+    st.learn("Kamanga solo.wav", "Strings", feats["track_04.wav"], save=False)
+    c = classify.classify_track("xyz_12.wav", feats["track_04.wav"], st)
+    check(c.category == "Strings" and c.source in ("knn", "audio"), "look-alike audio -> taught category")
+    st.learn("ABC.wav", "Qanun", feats["track_06.wav"], save=False)
+    c = classify.classify_track("unknown_99.wav", feats["track_06.wav"], st)
+    check(c.category == "Qanun", f"plucked stem taught as Qanun: {c.category}")
+    st.path = Path(_tf.mkdtemp()) / "l.json"
+    st.save()
+    check(learned.Store(st.path).predict_tokens("Sara 9")[0] == "Vocal", "learned data persists to disk")
+
+# ---- chords/key from the WHOLE mix, even when labels are wrong, and with detuned instruments
+for cents in (0, 40):
+    k = 2 ** (cents / 1200)
+    with tempfile.TemporaryDirectory() as d:
+        d = Path(d)
+        A, F, C, G = 220.0 * k, 174.61 * k, 261.63 * k, 196.0 * k
+        prog = [(A, "min"), (F, "maj"), (C, "maj"), (G, "maj")] * 3
+        write_wav(d / "Perc 1.wav", chord_stem(93, prog))                       # harmonic stem with a WRONG name
+        write_wav(d / "Drums.wav", kick(93, len(prog) * 4 * 60 / 93, pattern=(1, 1, 1, 1)))
+        write_wav(d / "Kick 2.wav", chord_stem(93, [(r / 2, q) for r, q in prog], bass=True, amp=0.5))  # root notes named Kick
+        write_wav(d / "Noise Loop.wav", hats(93, len(prog) * 4 * 60 / 93))
+        res = pipeline.analyse_files(sorted(d.glob("*.wav")), preset)
+        ev = chordmod.detect(res.tracks, res.tempo.bpm, "A minor", 4, key_weight=0.2, tuning_cents=res.key.get("tuning_cents"))
+        got = [chordmod.name(e) for e in ev]
+        check(got == ["Am", "F", "C", "G"] * 3, f"chords with mislabelled stems, detune {cents}c: {got}")
+        if cents:
+            check(abs(res.key["tuning_cents"] - cents) <= 20, f"tuning estimate {res.key['tuning_cents']} for +{cents}c")
 
 print(f"All {passed} checks passed.")

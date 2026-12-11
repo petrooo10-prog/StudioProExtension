@@ -36,7 +36,7 @@ def build_plan(session_name, analysis, bpm, key, chords=(), time_signature="4/4"
 
 
 def export_session(session_name, analysis, bpm, key, songs_folder=None, copy_media=True,
-                   detect_chords=True, chord_beats=4, progress=None):
+                   detect_chords=True, chord_beats=4, progress=None, key_locked=False):
     """Returns dict(folder, song, chords, key, notes)."""
     root = Path(songs_folder) if songs_folder else default_songs_folder()
     name = safe_name(session_name)
@@ -53,13 +53,15 @@ def export_session(session_name, analysis, bpm, key, songs_folder=None, copy_med
     events = []
     if detect_chords:
         try:
-            events = chordmod.detect(good, int(bpm), key, chord_beats)
-            refined = chordmod.refine_key({"key": key, "confidence": 1.0, "runner_up":
-                                           (analysis.key or {}).get("runner_up", "")}, events)
+            kw = 0.2 if key_locked else 0.05          # a key the user typed is trusted much more
+            tune = (analysis.key or {}).get("tuning_cents")
+            events = chordmod.detect(good, int(bpm), key, chord_beats, key_weight=kw, tuning_cents=tune)
+            refined = ({"key": key} if key_locked else chordmod.refine_key(
+                {"key": key, "confidence": 1.0, "runner_up": (analysis.key or {}).get("runner_up", "")}, events))
             if refined.get("refined"):
                 notes.append(f"key changed {key} -> {refined['key']} (chord progression decides)")
                 key = refined["key"]
-                events = chordmod.detect(good, int(bpm), key, chord_beats)
+                events = chordmod.detect(good, int(bpm), key, chord_beats, key_weight=kw, tuning_cents=tune)
         except Exception as e:                      # never block the export because of chords
             notes.append(f"chord detection skipped: {e}")
             events = []

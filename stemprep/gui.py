@@ -1,4 +1,5 @@
 """StemPrep GUI: dark, modern look built on ttk (no extra dependencies). English only."""
+import json
 import os
 import queue
 import subprocess
@@ -11,7 +12,7 @@ from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 from tkinter import font as tkfont
 
-from . import chords as chordmod, exporter, paths, pipeline, presets
+from . import chords as chordmod, exporter, learned, paths, pipeline, presets
 from .player import Player
 from .preset_editor import PresetEditor
 
@@ -61,6 +62,7 @@ class App(_Base):
         self._swatches = {}
         self.player = Player()
         self.cur, self.playhead, self._ph = None, 0.0, None
+        self._auto_key = ""
         self._token, self._want_play, self._dragging, self._silent = 0, False, False, False
         self._style()
         self._build()
@@ -170,6 +172,8 @@ class App(_Base):
         ttk.Button(bar, text="+  Add files", command=self.add_files).pack(side="left")
         ttk.Button(bar, text="+  Add folder", command=self.add_folder).pack(side="left", padx=8)
         ttk.Button(bar, text="Clear", command=self.clear).pack(side="left")
+        ttk.Button(bar, text="Remember labels", command=self.remember_labels).pack(side="left", padx=(16, 0))
+        ttk.Button(bar, text="Save feedback...", command=self.save_feedback).pack(side="left", padx=8)
         self.analyse_btn = ttk.Button(bar, text="Analyse", style="Accent.TButton", command=self.run_analysis)
         self.analyse_btn.pack(side="right")
 
@@ -354,6 +358,40 @@ class App(_Base):
             self.bpm_var.set(keep)
         self.status.set(f"Preset '{name}' saved.")
 
+    def remember_labels(self):
+        """Teach the program: store every current label (use after you reviewed the table)."""
+        if not self.analysis:
+            messagebox.showinfo("StemPrep", "Analyse first, fix any wrong types, then press Remember labels.")
+            return
+        st = learned.get_store()
+        n = 0
+        for t in self.analysis.tracks:
+            if not t.error:
+                st.learn(t.file, t.category, t.feats, save=False)
+                n += 1
+        st.save()
+        self.status.set(f"Remembered {n} labels. Similar stems / file names will be recognised next time.")
+
+    def save_feedback(self):
+        """Write numbers only (no audio): features, labels, tempo, key -> so the rules can be tuned."""
+        if not self.analysis:
+            messagebox.showinfo("StemPrep", "Analyse first.")
+            return
+        a = self.analysis
+        path = filedialog.asksaveasfilename(defaultextension=".json", initialfile="stemprep_feedback.json",
+                                            filetypes=[("JSON", "*.json")])
+        if not path:
+            return
+        data = {"version": 1, "bpm": self.bpm_var.get(), "key_typed": self.key_var.get(),
+                "key_detected": a.key, "tempo": {"bpm": a.tempo.bpm, "float": a.tempo.bpm_float,
+                                                 "confidence": a.tempo.confidence, "ref": a.tempo_ref},
+                "tracks": [{"file": t.file, "final_category": t.category, "source": t.source,
+                            "confidence": t.confidence, "flags": t.flags, "duration": t.duration,
+                            "first_sound_s": t.first_sound_s, "fader_db": t.fader_db, "features": t.feats}
+                           for t in a.tracks]}
+        Path(path).write_text(json.dumps(data, indent=2, ensure_ascii=False, default=float), encoding="utf-8")
+        self.status.set(f"Feedback saved: {path}")
+
     def open_song(self):
         """Open the last exported .song with Studio Pro (Windows file association)."""
         if not self.last_song or not Path(self.last_song).exists():
@@ -425,6 +463,7 @@ class App(_Base):
         if a.tempo.bpm:
             self.bpm_var.set(a.tempo.bpm)
         self.key_var.set(a.key["key"])
+        self._auto_key = a.key["key"]
         self.status.set("Done. Click a row to preview it. Double-click to change its type.")
         self.fill_table()
         if a.tracks and self.cur is None:
@@ -455,8 +494,10 @@ class App(_Base):
                                 f"  \u00b7  alt {alt}")
         else:
             self.tempo_info.set("No tempo detected. Type the BPM yourself.")
-        self.key_info.set(f"Confidence {round(a.key['confidence'] * 100)}%  \u00b7  runner-up {a.key['runner_up']}\n"
-                          "Major/minor model; maqam music may read off.")
+        tune = a.key.get("tuning_cents", 0)
+        self.key_info.set(f"Whole mix  \u00b7  confidence {round(a.key['confidence'] * 100)}%  \u00b7  runner-up {a.key['runner_up']}"
+                          + (f"  \u00b7  tuning {tune:+.0f} cents" if tune else "") +
+                          "\nIf you type the key yourself, chords follow it. Maqam music can read off.")
         self.warn_var.set("\u26a0  " + "   \u26a0  ".join(a.tempo_notes) if a.tempo_notes else "")
         self._reselect()
 
@@ -709,6 +750,8 @@ class App(_Base):
         t = self.analysis.tracks[int(row)]
         t.category, t.confidence, t.source = cat, 1.0, "user"
         t.flags = [f for f in t.flags if not f.startswith("audio suggests")]
+        learned.get_store().learn(t.file, cat, t.feats)          # next time this kind of stem is recognised
+        self.status.set(f"Learned: {t.file} \u2192 {cat}")
         keep = self.bpm_var.get()                       # never overwrite a BPM the user may have typed
         pipeline.refresh(self.analysis, self.preset)
         self.fill_table()
@@ -720,11 +763,13 @@ class App(_Base):
         self.export_btn.config(state="disabled")
         self.status.set("Writing session...")
         self.update_idletasks()
+        typed = self.key_var.get().strip()
         try:
             r = exporter.export_session(
-                self.session_var.get(), self.analysis, self.bpm_var.get(), self.key_var.get(),
+                self.session_var.get(), self.analysis, self.bpm_var.get(), typed,
                 self.out_var.get(), self.copy_var.get(), self.chord_var.get(), beats,
-                lambda i, n, f: (self.status.set(f"Copying {f}  ({i + 1}/{n})"), self.update_idletasks()))
+                lambda i, n, f: (self.status.set(f"Copying {f}  ({i + 1}/{n})"), self.update_idletasks()),
+                key_locked=bool(typed) and typed != self._auto_key)
         except Exception as e:
             messagebox.showerror("StemPrep", str(e))
             return
@@ -732,6 +777,7 @@ class App(_Base):
             self.export_btn.config(state="normal")
         if r["key"] != self.key_var.get():
             self.key_var.set(r["key"])
+            self._auto_key = r["key"]
         names = " ".join(chordmod.name(c) for c in r["chords"][:16])
         extra = ("\n\nChords: " + names + (" ..." if len(r["chords"]) > 16 else "")) if r["chords"] else ""
         notes = ("\n\n" + "\n".join(r["notes"])) if r["notes"] else ""

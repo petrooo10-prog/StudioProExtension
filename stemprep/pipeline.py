@@ -1,11 +1,13 @@
 """Analyse a set of stems -> tracks (type, name, colour, fader) + session tempo/key."""
+import os
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from pathlib import Path
 import statistics
 
 import numpy as np
 
-from . import audio_io, chords as chordmod, classify, key as keymod, levels, presets, tempo as tempomod, waveform
+from . import audio_io, chords as chordmod, classify, features, key as keymod, levels, presets, tempo as tempomod, waveform
 from .classify import RHYTHM
 
 
@@ -30,8 +32,9 @@ class TrackInfo:
     # cached analysis (small)
     env: object = None
     env_fr: float = 0.0
-    chroma: object = None
-    chroma_t: object = None        # chroma timeline (frames x 12) for chord detection
+    feats: object = None           # audio feature dict (features.py)
+    fine_t: object = None          # fine harmonic pitch-class timeline (T x 60), for key/chords
+    low_t: object = None           # same, low band only (bass notes)
     chroma_hop: float = 0.0
     peak_lin: float = 0.0
     wave_env: object = None        # (N x 2) min/max envelope for the waveform view
@@ -76,60 +79,73 @@ def analyse_track(path) -> TrackInfo:
     del mono_full
     y = audio_io.to_mono_analysis(data, sr)
     del data
-    feats = classify.audio_features(y, audio_io.ANALYSIS_SR)
-    c = classify.classify_track(p, feats, y, audio_io.ANALYSIS_SR)
+    t.feats = features.extract(y, audio_io.ANALYSIS_SR)
+    c = classify.classify_track(p, t.feats)
     t.category, t.confidence, t.source = c.category, c.confidence, c.source
     t.audio_guess = c.audio_guess
     t.flags.extend(c.flags)
     if t.peak_db <= -90:
         t.flags.append("silent file")
     t.env, t.env_fr = tempomod.onset_envelope(y, audio_io.ANALYSIS_SR)
-    t.chroma = keymod.chroma_vector(y, audio_io.ANALYSIS_SR)
-    ct, hop = keymod.chroma_timeline(y, audio_io.ANALYSIS_SR)
-    t.chroma_t, t.chroma_hop = (ct.astype("float32") if ct is not None else None), hop
+    t.fine_t, t.low_t, t.chroma_hop = keymod.fine_chroma_timeline(y, audio_io.ANALYSIS_SR)
     return t
 
 
 def compute_tempo(tracks, preset):
+    """Tempo by voting: up to 4 rhythmic tracks (priority order) + their combined onset envelope each
+    propose a BPM; the BPM supported by the most confidence wins, so one mislabelled or
+    non-rhythmic stem cannot set the tempo."""
     cfg = preset["tempo"]
     prio = cfg["reference_priority"]
     cands = sorted((t for t in tracks if t.category in prio and t.env is not None),
-                   key=lambda t: prio.index(t.category))
-    notes, results = [], []
-    for t in cands[:3]:
+                   key=lambda t: prio.index(t.category))[:4]
+    results = []                                     # (name, track or None, TempoResult)
+    for t in cands:
         r = tempomod.estimate_tempo(t.env, t.env_fr, t.duration, cfg["bpm_min"], cfg["bpm_max"])
         if r.bpm:
-            results.append((t, r))
+            results.append((t.file, t, r))
+    if len(cands) >= 2:
+        n = min(len(t.env) for t in cands)
+        comb = sum(t.env[:n] / (float(t.env[:n].max()) + 1e-9) for t in cands)
+        dur = min(t.duration for t in cands)
+        r = tempomod.estimate_tempo(comb, cands[0].env_fr, dur, cfg["bpm_min"], cfg["bpm_max"])
+        if r.bpm:
+            results.append(("combined rhythm tracks", None, r))
     if not results:
         return tempomod.TempoResult(), "", ["no rhythmic track found: set BPM manually"]
-    good = [x for x in results if x[1].confidence >= 0.2]
-    ref_t, ref_r = good[0] if good else max(results, key=lambda x: x[1].confidence)
-    if not good:
+
+    def support(i):
+        sup = 0.0
+        for j, (_, _, rj) in enumerate(results):
+            ratio = rj.bpm_float / results[i][2].bpm_float
+            if abs(ratio - 1) < 0.015:
+                sup += rj.confidence
+            elif abs(ratio - 2) < 0.03 or abs(ratio - 0.5) < 0.015:
+                sup += 0.4 * rj.confidence
+        return sup
+
+    order = sorted(range(len(results)), key=lambda i: (-round(support(i), 2), i))
+    ref_name, _, ref_r = results[order[0]]
+    notes = []
+    if ref_r.confidence < 0.2:
         notes.append("low tempo confidence: check BPM manually")
-    for t, r in results:
-        if t is ref_t:
-            continue
+    for name, _, r in results:
         ratio = r.bpm_float / ref_r.bpm_float
-        same = any(abs(ratio - k) < 0.015 for k in (1.0, 2.0, 0.5))
-        if not same and r.confidence >= 0.2:
-            notes.append(f"{t.file} suggests {r.bpm} BPM (reference {ref_r.bpm})")
+        same = any(abs(ratio - k) < 0.02 for k in (1.0, 2.0, 0.5))
+        if not same and r.confidence >= 0.3:
+            notes.append(f"{name} suggests {r.bpm} BPM (chosen {ref_r.bpm})")
     tol = cfg.get("offset_tolerance_ms", 30)
     if abs(ref_r.offset_ms) > tol:
         notes.append(f"beat grid is {ref_r.offset_ms:+.0f} ms from file start (not moved)")
     if abs(ref_r.drift_ms_at_end) > 50:
         notes.append(f"integer BPM drifts ~{ref_r.drift_ms_at_end:+.0f} ms by the end "
                      f"(true tempo ~{ref_r.bpm_float}); adjust manually")
-    return ref_r, ref_t.file, notes
+    return ref_r, ref_name, notes
 
 
 def compute_key(tracks):
-    ch, w = [], []
-    for t in tracks:
-        if t.chroma is None or t.category in RHYTHM or t.category in ("FX", "Other"):
-            continue
-        ch.append(t.chroma)
-        w.append(1.5 if t.category == "Bass" else 1.0)
-    return keymod.estimate_key(ch, w)
+    """Key of the whole mix (all tracks summed with their rough-mix gains), plus detected tuning."""
+    return keymod.analyse_mix([t for t in tracks if not t.error])
 
 
 def apply_preset(tracks, preset):
@@ -156,20 +172,25 @@ def apply_preset(tracks, preset):
 def analyse_files(paths, preset, progress=None) -> Analysis:
     a = Analysis()
     paths = list(paths)
-    for i, p in enumerate(paths):
-        if progress:
-            progress(i, len(paths), Path(p).name)
-        a.tracks.append(analyse_track(p))
+    results = [None] * len(paths)
+    with ThreadPoolExecutor(max_workers=max(1, min(4, os.cpu_count() or 2))) as ex:
+        futs = {ex.submit(analyse_track, p): i for i, p in enumerate(paths)}
+        for n, fut in enumerate(as_completed(futs)):
+            i = futs[fut]
+            results[i] = fut.result()
+            if progress:
+                progress(n + 1, len(paths), Path(paths[i]).name)
+    a.tracks.extend(results)
     if progress:
         progress(len(paths), len(paths), "tempo / key")
     a.tempo, a.tempo_ref, a.tempo_notes = compute_tempo(a.tracks, preset)
+    apply_preset(a.tracks, preset)               # faders first: the key analysis weights tracks by them
     a.key = compute_key(a.tracks)
-    apply_preset(a.tracks, preset)
     return a
 
 
 def refresh(a: Analysis, preset):
     """Call after the user changes categories."""
     a.tempo, a.tempo_ref, a.tempo_notes = compute_tempo(a.tracks, preset)
-    a.key = compute_key(a.tracks)
     apply_preset(a.tracks, preset)
+    a.key = compute_key(a.tracks)

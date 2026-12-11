@@ -86,3 +86,40 @@ def chord_stem(bpm, chords, beats_per_chord=4, sr=SR, bass=False, amp=0.3):
         freqs = [root] if bass else [root, third, fifth]
         out.append(tone(freqs, dur=seg, sr=sr, harm=3, amp=amp))
     return np.concatenate(out)
+
+
+def plucked(dur=40, sr=SR, bpm=140, notes=(440, 523.25, 587.33, 659.25, 783.99), seed=3):
+    """qanun-like: fast decaying plucked harmonic notes."""
+    n = int(dur * sr)
+    y = np.zeros(n)
+    rng = np.random.default_rng(seed)
+    k = 0
+    while k * 60 / bpm / 2 < dur - 1:
+        f = notes[rng.integers(0, len(notes))]
+        s = int(k * 60 / bpm / 2 * sr)
+        t = np.arange(int(0.8 * sr)) / sr
+        seg = sum(np.sin(2 * np.pi * f * h * t) / h for h in range(1, 6)) * np.exp(-t * 6)
+        y[s:s + len(seg)] += seg[: n - s]
+        k += 1
+    return 0.5 * y / np.abs(y).max()
+
+
+def vox(dur=40, sr=SR):
+    """voice-like: gliding pitch + vibrato, syllabic amplitude modulation, pauses."""
+    t = np.arange(int(dur * sr)) / sr
+    f0 = 300 + 60 * np.sin(2 * np.pi * .3 * t) + 8 * np.sin(2 * np.pi * 5.5 * t)
+    ph = 2 * np.pi * np.cumsum(f0) / sr
+    y = sum(np.sin(h * ph) / h for h in range(1, 12))
+    am = np.clip(np.sin(2 * np.pi * 4 * t), 0, 1) ** .7
+    gate = (np.sin(2 * np.pi * t / 4.5) > -0.4).astype(float)
+    return 0.5 * y * am * gate / np.abs(y).max()
+
+
+def strings(dur=40, sr=SR, freqs=(440, 554.37, 659.25)):
+    """bowed section: sustained chord with vibrato."""
+    t = np.arange(int(dur * sr)) / sr
+    y = 0
+    for f in freqs:
+        v = f * (1 + 0.004 * np.sin(2 * np.pi * 5.5 * t))
+        y = y + sum(np.sin(2 * np.pi * np.cumsum(v * h) / sr) / h ** 1.2 for h in range(1, 10))
+    return 0.4 * y / np.abs(y).max()
