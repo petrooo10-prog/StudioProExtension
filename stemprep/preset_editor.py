@@ -15,8 +15,8 @@ class PresetEditor(tk.Toplevel):
         self.preset = copy.deepcopy(preset)
         self.title("Edit preset - colours & levels")
         self.configure(bg=colors["bg"])
-        self.geometry("580x700")
-        self.minsize(520, 480)
+        self.geometry("640x780")
+        self.minsize(600, 560)
         self.transient(master)
         self._build()
         try:
@@ -31,7 +31,7 @@ class PresetEditor(tk.Toplevel):
         C = self.C
         for w in self.winfo_children():
             w.destroy()
-        self.swatches, self.fader_vars = {}, {}
+        self.swatches, self.fader_vars, self.bal_vars = {}, {}, {}
         root = ttk.Frame(self, padding=16)
         root.pack(fill="both", expand=True)
 
@@ -51,17 +51,34 @@ class PresetEditor(tk.Toplevel):
                                    command=self.pick_group)
         self.group_btn.pack(side="left")
         lv = self.preset["levels"]
-        row2 = ttk.Frame(top, style="Card.TFrame")
-        row2.pack(fill="x", pady=(10, 0))
-        ttk.Label(row2, text="Rough-mix level range (dB)", style="Card.TLabel", width=24).pack(side="left")
-        self.min_var, self.max_var = tk.DoubleVar(value=lv["min_db"]), tk.DoubleVar(value=lv["max_db"])
-        ttk.Spinbox(row2, from_=-40, to=0, increment=1, textvariable=self.min_var, width=6).pack(side="left")
-        ttk.Label(row2, text="  to  ", style="Card.TLabel").pack(side="left")
-        ttk.Spinbox(row2, from_=-40, to=0, increment=1, textvariable=self.max_var, width=6).pack(side="left")
+        self.mode_var = tk.StringVar(value="Peak range (legacy)" if lv.get("mode") == "peak"
+                                     else "Mix balance (loudness)")
+        for label, build in (("Fader mode", "mode"), ("Mix loudness target (LUFS)", "mix"),
+                             ("Backing vocals vs lead (dB)", "bv"), ("Peak ceiling after fader (dBFS)", "ceil"),
+                             ("Legacy peak range min / max (dB)", "legacy")):
+            r = ttk.Frame(top, style="Card.TFrame")
+            r.pack(fill="x", pady=(8, 0))
+            ttk.Label(r, text=label, style="Card.TLabel", width=30).pack(side="left")
+            if build == "mode":
+                ttk.Combobox(r, textvariable=self.mode_var, state="readonly", width=24,
+                             values=["Mix balance (loudness)", "Peak range (legacy)"]).pack(side="left")
+            elif build == "mix":
+                self.mix_var = tk.DoubleVar(value=lv.get("mix_lufs", -20.0))
+                ttk.Spinbox(r, from_=-40, to=-6, increment=1, textvariable=self.mix_var, width=7).pack(side="left")
+            elif build == "bv":
+                self.bv_var = tk.DoubleVar(value=lv.get("backing_vocal_db", -6.0))
+                ttk.Spinbox(r, from_=-20, to=0, increment=1, textvariable=self.bv_var, width=7).pack(side="left")
+            elif build == "ceil":
+                self.ceil_var = tk.DoubleVar(value=lv.get("peak_ceiling_db", -3.0))
+                ttk.Spinbox(r, from_=-20, to=0, increment=0.5, textvariable=self.ceil_var, width=7).pack(side="left")
+            else:
+                self.min_var, self.max_var = tk.DoubleVar(value=lv["min_db"]), tk.DoubleVar(value=lv["max_db"])
+                ttk.Spinbox(r, from_=-40, to=0, increment=1, textvariable=self.min_var, width=6).pack(side="left")
+                ttk.Label(r, text="  to  ", style="Card.TLabel").pack(side="left")
+                ttk.Spinbox(r, from_=-40, to=0, increment=1, textvariable=self.max_var, width=6).pack(side="left")
 
         # scrollable category list
         box = ttk.Frame(root, style="Card.TFrame")
-        box.pack(fill="both", expand=True, pady=(12, 0))
         canvas = tk.Canvas(box, bg=C["card"], highlightthickness=0, bd=0)
         sb = ttk.Scrollbar(box, orient="vertical", command=canvas.yview)
         inner = ttk.Frame(canvas, style="Card.TFrame", padding=(12, 8))
@@ -76,8 +93,9 @@ class PresetEditor(tk.Toplevel):
 
         hdr = ttk.Frame(inner, style="Card.TFrame")
         hdr.pack(fill="x", pady=(0, 4))
-        ttk.Label(hdr, text="TYPE", style="H2.TLabel", width=16).pack(side="left", padx=(58, 0))
-        ttk.Label(hdr, text="FADER TARGET (dB)", style="H2.TLabel").pack(side="left")
+        ttk.Label(hdr, text="TYPE", style="H2.TLabel", width=14).pack(side="left", padx=(58, 0))
+        ttk.Label(hdr, text="BALANCE vs lead vocal (dB)", style="H2.TLabel", width=26).pack(side="left")
+        ttk.Label(hdr, text="PEAK TARGET (legacy)", style="H2.TLabel").pack(side="left")
         cats = self.preset["categories"]
         for cat in sorted(cats, key=lambda c: cats[c]["order"]):
             r = ttk.Frame(inner, style="Card.TFrame")
@@ -87,13 +105,17 @@ class PresetEditor(tk.Toplevel):
                           command=lambda c=cat: self.pick(c))
             b.pack(side="left", padx=(0, 12))
             self.swatches[cat] = b
-            ttk.Label(r, text=cat, style="Card.TLabel", width=16).pack(side="left")
+            ttk.Label(r, text=cat, style="Card.TLabel", width=14).pack(side="left")
+            bv = tk.DoubleVar(value=cats[cat].get("balance_db", -10.0))
+            self.bal_vars[cat] = bv
+            ttk.Spinbox(r, from_=-30, to=6, increment=0.5, textvariable=bv, width=7).pack(side="left", padx=(0, 60))
             v = tk.DoubleVar(value=cats[cat]["fader_target_db"])
             self.fader_vars[cat] = v
             ttk.Spinbox(r, from_=-40, to=0, increment=0.5, textvariable=v, width=7).pack(side="left")
 
         foot = ttk.Frame(root)
-        foot.pack(fill="x", pady=(12, 0))
+        foot.pack(side="bottom", fill="x", pady=(12, 0))          # always visible, even in a small window
+        box.pack(fill="both", expand=True, pady=(12, 0))
         ttk.Button(foot, text="Reset to defaults", command=self.reset).pack(side="left")
         ttk.Button(foot, text="Cancel", command=self.destroy).pack(side="right")
         ttk.Button(foot, text="Save as...", command=self.save_as).pack(side="right", padx=8)
@@ -131,6 +153,12 @@ class PresetEditor(tk.Toplevel):
             lo, hi = float(self.min_var.get()), float(self.max_var.get())
             for cat, v in self.fader_vars.items():
                 self.preset["categories"][cat]["fader_target_db"] = float(v.get())
+            for cat, v in self.bal_vars.items():
+                self.preset["categories"][cat]["balance_db"] = float(v.get())
+            self.preset["levels"].update(
+                mode="peak" if self.mode_var.get().startswith("Peak") else "balance",
+                mix_lufs=float(self.mix_var.get()), backing_vocal_db=float(self.bv_var.get()),
+                peak_ceiling_db=float(self.ceil_var.get()))
         except (tk.TclError, ValueError):
             messagebox.showerror("StemPrep", "Levels must be numbers.", parent=self)
             return False

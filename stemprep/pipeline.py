@@ -7,7 +7,7 @@ import statistics
 
 import numpy as np
 
-from . import audio_io, chords as chordmod, classify, features, key as keymod, levels, presets, tempo as tempomod, waveform
+from . import audio_io, balance, chords as chordmod, classify, features, key as keymod, levels, loudness, presets, tempo as tempomod, waveform
 from .classify import RHYTHM
 
 
@@ -37,6 +37,7 @@ class TrackInfo:
     low_t: object = None           # same, low band only (bass notes)
     chroma_hop: float = 0.0
     peak_lin: float = 0.0
+    lufs: float = -120.0           # gated loudness while the stem plays (BS.1770 style)
     wave_env: object = None        # (N x 2) min/max envelope for the waveform view
     first_sound_s: float = 0.0     # where the audio actually starts
     frames: int = 0
@@ -76,6 +77,7 @@ def analyse_track(path) -> TrackInfo:
     mono_full = data.mean(axis=1) if data.shape[1] > 1 else data[:, 0]
     t.wave_env = waveform.envelope(mono_full)
     t.first_sound_s = round(waveform.first_sound(mono_full, sr, t.peak_lin), 2)
+    t.lufs = loudness.measure(data, sr)
     del mono_full
     y = audio_io.to_mono_analysis(data, sr)
     del data
@@ -153,12 +155,16 @@ def apply_preset(tracks, preset):
     presets.assign_names(tracks, preset)
     lv = preset["levels"]
     for t in tracks:
-        info = presets.category_info(preset, t.category)
-        t.color = info["color"]
-        fr = levels.compute_fader(t.peak_db, info["fader_target_db"], lv["min_db"], lv["max_db"],
-                                  lv["max_fader_db"])
-        t.fader_db, t.clip_gain_db = fr.fader_db, fr.clip_gain_db
-        t.notes = [fr.note] if fr.note else []
+        t.color = presets.category_info(preset, t.category)["color"]
+    if lv.get("mode", "balance") == "balance":
+        balance.compute(tracks, preset, presets.category_info)
+    else:                                                       # legacy: per-category peak target
+        for t in tracks:
+            info = presets.category_info(preset, t.category)
+            fr = levels.compute_fader(t.peak_db, info["fader_target_db"], lv["min_db"], lv["max_db"],
+                                      lv["max_fader_db"])
+            t.fader_db, t.clip_gain_db = fr.fader_db, fr.clip_gain_db
+            t.notes = [fr.note] if fr.note else []
     durs = [t.duration for t in tracks if t.duration > 0]
     if len(durs) >= 3:
         med = statistics.median(durs)

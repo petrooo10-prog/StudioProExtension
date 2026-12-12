@@ -1,4 +1,5 @@
 """Run:  python tests/test_core.py   (no pytest needed)"""
+import copy
 import json
 import os
 import sys
@@ -226,5 +227,58 @@ for cents in (0, 40):
         check(got == ["Am", "F", "C", "G"] * 3, f"chords with mislabelled stems, detune {cents}c: {got}")
         if cents:
             check(abs(res.key["tuning_cents"] - cents) <= 20, f"tuning estimate {res.key['tuning_cents']} for +{cents}c")
+
+# ---- loudness (BS.1770-style) + loudness-based rough-mix balance
+from stemprep import loudness, balance
+t_ = np.arange(48000 * 10) / 48000
+s1k = (0.1 * np.sin(2 * np.pi * 1000 * t_)).astype(np.float32)
+check(-24.3 < loudness.measure(s1k[:, None], 48000) < -22.7, "mono 1 kHz @ -20 dBFS ~ -23.7 LUFS")
+check(abs(loudness.measure(np.stack([s1k, s1k], 1), 48000) - loudness.measure(s1k[:, None], 48000) - 3.0) < 0.2, "stereo = +3 LU")
+half = s1k.copy(); half[:48000 * 5] = 0
+check(abs(loudness.measure(half[:, None], 48000) - loudness.measure(s1k[:, None], 48000)) < 0.4, "gate ignores silent half")
+check(loudness.measure(np.zeros((48000, 1), np.float32), 48000) < -90, "silence")
+
+learned.set_store(learned.Store(Path(_tf.mkdtemp()) / "learned.json"))
+with tempfile.TemporaryDirectory() as d:
+    d = Path(d)
+    write_wav(d / "Kick.wav", kick(93, 40, pattern=(1, 1, 1, 1)))
+    write_wav(d / "Bass.wav", bassline(93, 40) * 1.2)
+    write_wav(d / "Lead Vocal.wav", vox() * 0.5)
+    write_wav(d / "Backing Vocal.wav", vox() * 0.45)
+    write_wav(d / "Strings.wav", strings() * 2.2)                      # sustained and LOUD (the reported problem)
+    write_wav(d / "Pad.wav", tone([220, 261.63, 329.63], dur=40, amp=.95))
+    write_wav(d / "Guitar.wav", plucked() * 1.5)
+    res = pipeline.analyse_files(sorted(d.glob("*.wav")), preset)
+    post = {t.file: t.lufs + t.fader_db for t in res.tracks}
+    cat = {t.file: t.category for t in res.tracks}
+    lead = post["Lead Vocal.wav"]
+    check(lead - post["Pad.wav"] > 10 and lead - post["Strings.wav"] > 9, "pads/strings sit well below the vocal")
+    check(2.0 < lead - post["Kick.wav"] < 6.5 and 3.0 < lead - post["Bass.wav"] < 7.5, "kick/bass strong, just under the vocal")
+    check(4.5 < lead - post["Backing Vocal.wav"] < 7.5, "backing vocal ~6 dB below the lead")
+    check(post["Guitar.wav"] < lead - 5, "guitar behind the vocal")
+    check(abs(balance.mix_lufs_estimate(res.tracks) - preset["levels"]["mix_lufs"]) < 1.0, "mix lands on the target loudness")
+    check(all(t.fader_db <= preset["levels"]["max_fader_db"] + 1e-6 for t in res.tracks), "faders within range")
+    check(all(t.peak_db + t.fader_db <= preset["levels"]["peak_ceiling_db"] + 0.2 for t in res.tracks if t.fader_db < 6), "no stem clips after its fader")
+    # legacy peak mode still available
+    import copy
+    leg = copy.deepcopy(preset); leg["levels"]["mode"] = "peak"
+    pipeline.apply_preset(res.tracks, leg)
+    check(all(-12.3 <= t.peak_db + t.fader_db <= -5.7 or t.clip_gain_db for t in res.tracks), "legacy peak mode")
+
+# ---- presets written by an older version (no balance_db) still load
+old = copy.deepcopy(preset)
+for c_ in old["categories"].values():
+    c_.pop("balance_db")
+old["levels"].pop("mix_lufs")
+with tempfile.TemporaryDirectory() as d:
+    d = Path(d)
+    (d / "Old.json").write_text(json.dumps(old), encoding="utf-8")
+    orig = presets.preset_path
+    presets.preset_path = lambda n: d / f"{n}.json"
+    try:
+        lp = presets.load_preset("Old")
+    finally:
+        presets.preset_path = orig
+    check(lp["categories"]["Vocal"]["balance_db"] == 0 and lp["levels"]["mix_lufs"] == -20.0, "old preset gets new defaults")
 
 print(f"All {passed} checks passed.")

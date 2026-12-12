@@ -12,7 +12,7 @@ from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 from tkinter import font as tkfont
 
-from . import chords as chordmod, exporter, learned, paths, pipeline, presets
+from . import balance, chords as chordmod, exporter, learned, paths, pipeline, presets
 from .player import Player
 from .preset_editor import PresetEditor
 
@@ -180,9 +180,9 @@ class App(_Base):
         # table
         table = ttk.Frame(root, style="Card.TFrame")
         self._table = table
-        cols = ("file", "type", "conf", "name", "fader", "notes")
-        heads = ("File", "Detected type", "Confidence", "Track name", "Fader (dB)", "Notes")
-        widths = (250, 120, 90, 130, 90, 420)
+        cols = ("file", "type", "conf", "name", "lufs", "fader", "notes")
+        heads = ("File", "Detected type", "Confidence", "Track name", "Loudness", "Fader (dB)", "Notes")
+        widths = (240, 110, 85, 120, 80, 85, 380)
         self.tree = ttk.Treeview(table, columns=cols, show="tree headings", selectmode="browse")
         self.tree.heading("#0", text="")
         self.tree.column("#0", width=46, stretch=False)
@@ -464,7 +464,9 @@ class App(_Base):
             self.bpm_var.set(a.tempo.bpm)
         self.key_var.set(a.key["key"])
         self._auto_key = a.key["key"]
-        self.status.set("Done. Click a row to preview it. Double-click to change its type.")
+        est = balance.mix_lufs_estimate(a.tracks)
+        self.status.set("Done. Click a row to preview it, double-click to change its type."
+                        + (f"  Rough mix \u2248 {est} LUFS." if est is not None else ""))
         self.fill_table()
         if a.tracks and self.cur is None:
             self.tree.selection_set("0")
@@ -473,7 +475,7 @@ class App(_Base):
         self.tree.delete(*self.tree.get_children())
         for i, p in enumerate(self.files):
             self.tree.insert("", "end", iid=str(i), text="", image=self._swatch(C["line"]),
-                             values=(Path(p).name, "\u2014", "", "", "", ""))
+                             values=(Path(p).name, "\u2014", "", "", "", "", ""))
         self._set_empty()
 
     def fill_table(self):
@@ -484,6 +486,7 @@ class App(_Base):
             tags = ("bad",) if t.error else (("low",) if t.confidence < 0.6 else ())
             self.tree.insert("", "end", iid=str(i), text="", image=self._swatch(t.color), tags=tags,
                              values=(t.file, t.category, f"{round(t.confidence * 100)}%", t.name,
+                                     f"{t.lufs:.1f} LUFS" if t.lufs > -90 else "\u2014",
                                      f"{t.fader_db:+.1f}", notes))
         self._set_empty()
         r = a.tempo

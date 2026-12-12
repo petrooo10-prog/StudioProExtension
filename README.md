@@ -1,4 +1,4 @@
-# StemPrep v0.8 (نسخة أولية)
+# StemPrep v0.9 (نسخة أولية)
 
 برنامج مستقل (Windows 10/11) بياخد stems (wav) ويحلّلها:
 - نوع الآلة من اسم الملف أولاً، ثم من الصوت كاحتياطي
@@ -42,6 +42,13 @@ Space تشغيل/إيقاف، ←/→ تقديم/تأخير 2 ثانية، ↑/�
 ## الـ key والـ chords
 الـ key والـ chords بيتحسبوا من **مجموع كل التراكات** (بوزن الـ fader) بعد فصل الجزء الهارموني، مع تقدير الـ tuning.
 لو كتبت الـ key بإيدك (مثلاً A minor) الـ chords بتتبعه بقوة أكبر.
+
+## الـ rough mix (الـ faders)
+التوازن بيتحسب على **الـ loudness** (قياس شبه BS.1770 وقت ما التراك شغال) مش على الـ peak:
+- الفوكال الـ lead هو المرجع، والـ backing تحته بـ 6 dB
+- الـ kick/drums/bass أقوى (حوالي 4-6 dB تحت الفوكال)، والـ guitar/keys/oud/qanun خلف الفوكال، والـ pads والكمنجات أبعد
+- المجموع يقع على **Mix loudness target** (افتراضي -20 LUFS)، وفيه حماية إن مفيش تراك يعدّي -3 dBFS بعد الـ fader
+كل الأرقام قابلة للتعديل من **Edit colours & levels** (Balance لكل نوع). وضع **Peak range (legacy)** لسه موجود.
 
 ## الخطوات
 1. Add files (أو اسحبهم) ← 2. Analyse ← 3. Export session ← 4. Open in Studio Pro (زرار تحت، أو بيسألك بعد الـ Export)
